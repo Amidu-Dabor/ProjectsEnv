@@ -4,6 +4,7 @@ import json
 import random
 import argparse
 import os
+import sys
 import csv
 import pandas as pd
 from typing import List, Dict, Any, Tuple, Optional
@@ -24,6 +25,13 @@ from configs.config import GPT4O_MODEL, CLAUDE_MODEL
 # Constants for test configuration
 DEFAULT_TEST_ITERATIONS = 20
 DEFAULT_OUTPUT_DIR = "evaluation_results"
+# Stop the run if more than this share of model calls fail. A broken run must
+# not produce a report that looks like a real one.
+DEFAULT_MAX_ERROR_RATE = 0.10
+
+
+class EvaluationError(RuntimeError):
+    """Raised when too many model calls fail for the results to be trusted."""
 
 # Test queries matching Chapter 5 complexity levels
 TEST_QUERIES = {
@@ -72,13 +80,15 @@ class EnhancedLLMEvaluator:
         study_model: str = CLAUDE_MODEL,
         retriever = None,
         output_dir: str = DEFAULT_OUTPUT_DIR,
-        wandb_tracking: bool = True
+        wandb_tracking: bool = True,
+        max_error_rate: float = DEFAULT_MAX_ERROR_RATE
     ):
         self.general_model = general_model
         self.study_model = study_model
         self.retriever = retriever
         self.output_dir = output_dir
         self.wandb_tracking = wandb_tracking
+        self.max_error_rate = max_error_rate
         
         # Create output directory
         os.makedirs(output_dir, exist_ok=True)
@@ -112,6 +122,10 @@ class EnhancedLLMEvaluator:
             "study": []
         }
         
+        # Model calls that failed. They are kept out of self.results so an
+        # error is never scored or averaged as if it were an answer.
+        self.failed_calls = []
+        
         # Chapter 5 specific metrics
         self.chapter5_metrics = {
             "overall": {"response_time": [], "accuracy": [], "tokens": []},
@@ -126,25 +140,57 @@ class EnhancedLLMEvaluator:
             }
         }
     
+    def _call_model(self, model: str, system_prompt: str, query: str) -> Tuple[str, int]:
+        """Send one query to the provider that serves `model`.
+
+        Returns the answer text and the total tokens the provider reports.
+        """
+        if model.startswith("claude"):
+            response = self.claude_client.messages.create(
+                model=model,
+                system=system_prompt,
+                messages=[{"role": "user", "content": query}],
+                max_tokens=1000,
+                temperature=0.7
+            )
+            tokens = response.usage.input_tokens + response.usage.output_tokens
+            return response.content[0].text, tokens
+        
+        response = self.openai_client.chat.completions.create(
+            model=model,
+            messages=[
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": query}
+            ],
+            max_tokens=1000,
+            temperature=0.7
+        )
+        return response.choices[0].message.content, response.usage.total_tokens
+    
     def _generate_response(
         self, 
         query: str, 
         model_type: str, 
         with_rag: bool = True
     ) -> Tuple[str, float, Dict[str, Any]]:
-        """Generate response with detailed metrics tracking."""
+        """Generate response with detailed metrics tracking.
+
+        If the model call fails, metadata["failed"] is True and the response
+        text is empty. Callers must not score a failed call.
+        """
         start_time = time.time()
         response_text = ""
         metadata = {
             "token_count": 0,
             "retrieved_docs": [],
-            "error": None
+            "error": None,
+            "failed": False
         }
         
         try:
             if model_type == "general":
-                # Use OpenAI for general queries
-                messages = [{"role": "system", "content": self.general_prompt}]
+                model = self.general_model
+                system_prompt = self.general_prompt
                 
                 # Add RAG context if enabled
                 if with_rag and self.retriever:
@@ -153,45 +199,22 @@ class EnhancedLLMEvaluator:
                         if docs:
                             metadata["retrieved_docs"] = [doc.page_content[:200] + "..." for doc in docs]
                             context_text = "\n\n".join([doc.page_content for doc in docs])
-                            messages.insert(1, {
-                                "role": "system",
-                                "content": f"Additional Context:\n{context_text}"
-                            })
+                            system_prompt = f"{system_prompt}\n\nAdditional Context:\n{context_text}"
                     except Exception as e:
                         print(f"RAG retrieval error: {e}")
                         metadata["error"] = f"RAG error: {str(e)}"
-                
-                messages.append({"role": "user", "content": query})
-                
-                # Generate response
-                response = self.openai_client.chat.completions.create(
-                    model=self.general_model,
-                    messages=messages,
-                    max_tokens=1000,
-                    temperature=0.7
-                )
-                
-                response_text = response.choices[0].message.content
-                metadata["token_count"] = response.usage.total_tokens
-                
             elif model_type == "study":
-                # Use Claude for study queries
-                response = self.claude_client.messages.create(
-                    model=self.study_model,
-                    system=self.study_prompt,
-                    messages=[{"role": "user", "content": query}],
-                    max_tokens=1000,
-                    temperature=0.7
-                )
-                
-                response_text = response.content[0].text
-                # Estimate tokens for Claude
-                metadata["token_count"] = int(len(query.split()) + len(response_text.split()) * 1.3)
+                model = self.study_model
+                system_prompt = self.study_prompt
+            else:
+                raise ValueError(f"Unknown model_type: {model_type}")
+            
+            response_text, metadata["token_count"] = self._call_model(model, system_prompt, query)
         
         except Exception as e:
             print(f"Error generating response: {e}")
-            response_text = f"Error: {str(e)}"
             metadata["error"] = str(e)
+            metadata["failed"] = True
         
         response_time = time.time() - start_time
         return response_text, response_time, metadata
@@ -221,11 +244,109 @@ class EnhancedLLMEvaluator:
         elif len(response) > 2000:  # Very comprehensive
             accuracy = min(1.0, accuracy * 1.1)
         
-        # Check for errors
-        if "error" in response.lower() or "unable to" in response.lower():
+        # Penalise answers that say they could not help. Failed model calls
+        # never reach this function, so the word "error" is not penalised:
+        # a good answer to a debugging question can contain it.
+        if "unable to" in response.lower():
             accuracy *= 0.7
         
         return min(1.0, max(0.0, accuracy))
+    
+    def _run_query(
+        self,
+        query_data: Dict[str, Any],
+        query_id: str,
+        complexity: str,
+        model_type: str,
+        with_rag: bool,
+        metric_groups: List[Dict[str, list]],
+        wandb_session: Optional[str] = None
+    ) -> None:
+        """Run one test query, then score and record it.
+
+        A failed model call is logged to self.failed_calls and nothing else:
+        it gets no accuracy score and is left out of every average.
+        """
+        query_text = query_data["query"]
+        response, time_taken, metadata = self._generate_response(
+            query_text, model_type, with_rag=with_rag
+        )
+        
+        if metadata["failed"]:
+            self.failed_calls.append({
+                "query_id": query_id,
+                "query_text": query_text,
+                "query_complexity": complexity,
+                "model_type": model_type,
+                "with_rag": with_rag,
+                "error": metadata["error"]
+            })
+            return
+        
+        accuracy = self._evaluate_response_quality(query_data, response)
+        
+        # Store results
+        self.results[model_type].append({
+            "query_id": query_id,
+            "query_text": query_text,
+            "query_complexity": complexity,
+            "query_category": query_data["category"],
+            "response_time": round(time_taken, 4),
+            "accuracy": round(accuracy, 4),
+            "tokens": metadata["token_count"],
+            "with_rag": with_rag,
+            "error": metadata.get("error")
+        })
+        
+        # Update Chapter 5 metrics
+        for group in metric_groups:
+            group["response_time"].append(time_taken)
+            group["accuracy"].append(accuracy)
+            group["tokens"].append(metadata["token_count"])
+        
+        # Log to W&B
+        if wandb_session and self.wandb_tracking and self.wandb_tracker:
+            self.wandb_tracker.log_conversation(
+                session_id=wandb_session,
+                user_id="evaluator",
+                chat_type="general" if model_type == "general" else "study_support",
+                query=query_text,
+                response=response,
+                context_used=metadata["retrieved_docs"],
+                tokens=metadata["token_count"],
+                response_time=time_taken,
+                feedback=None,
+                query_complexity=complexity,
+                accuracy_score=accuracy
+            )
+    
+    def _error_stats(self) -> Dict[str, Any]:
+        """Count failed model calls against all calls attempted."""
+        failed = len(self.failed_calls)
+        total = failed + len(self.results["general"]) + len(self.results["study"])
+        return {
+            "failed_calls": failed,
+            "total_calls": total,
+            "error_rate": failed / total if total else 0.0
+        }
+    
+    def _check_error_rate(self) -> None:
+        """Save any failed calls, and stop the run if there are too many."""
+        stats = self._error_stats()
+        if not self.failed_calls:
+            return
+        
+        failed_path = os.path.join(self.output_dir, "chapter5_failed_calls.csv")
+        pd.DataFrame(self.failed_calls).to_csv(failed_path, index=False)
+        print(f"\n⚠️  {stats['failed_calls']} of {stats['total_calls']} model calls failed "
+              f"({stats['error_rate']*100:.1f}%). Details: {failed_path}")
+        
+        if stats["error_rate"] > self.max_error_rate:
+            raise EvaluationError(
+                f"{stats['error_rate']*100:.1f}% of model calls failed "
+                f"(limit {self.max_error_rate*100:.0f}%). First error: "
+                f"{self.failed_calls[0]['error']}"
+            )
     
     def run_chapter5_evaluation(self, iterations_per_complexity: int = 5):
         """Run evaluation matching Chapter 5 test structure."""
@@ -242,82 +363,25 @@ class EnhancedLLMEvaluator:
             
             for i in range(min(iterations_per_complexity, len(queries))):
                 query_data = queries[i % len(queries)]
-                query_text = query_data["query"]
-                print(f"    - {query_text[:60]}...")
+                print(f"    - {query_data['query'][:60]}...")
                 
                 # Test with RAG (if available)
                 if self.retriever:
-                    response, time_taken, metadata = self._generate_response(
-                        query_text, "general", with_rag=True
+                    self._run_query(
+                        query_data, f"GE{i+1}", complexity, "general", with_rag=True,
+                        metric_groups=[
+                            self.chapter5_metrics["overall"],
+                            self.chapter5_metrics["by_complexity"][complexity],
+                            self.chapter5_metrics["rag_comparison"]["with_rag"]
+                        ],
+                        wandb_session=f"eval_general_{complexity}_{i}"
                     )
-                    accuracy = self._evaluate_response_quality(query_data, response)
-                    
-                    # Store results
-                    result = {
-                        "query_id": f"GE{i+1}",
-                        "query_text": query_text,
-                        "query_complexity": complexity,
-                        "query_category": query_data["category"],
-                        "response_time": round(time_taken, 4),
-                        "accuracy": round(accuracy, 4),
-                        "tokens": metadata["token_count"],
-                        "with_rag": True,
-                        "error": metadata.get("error")
-                    }
-                    self.results["general"].append(result)
-                    
-                    # Update Chapter 5 metrics
-                    self.chapter5_metrics["overall"]["response_time"].append(time_taken)
-                    self.chapter5_metrics["overall"]["accuracy"].append(accuracy)
-                    self.chapter5_metrics["overall"]["tokens"].append(metadata["token_count"])
-                    
-                    self.chapter5_metrics["by_complexity"][complexity]["response_time"].append(time_taken)
-                    self.chapter5_metrics["by_complexity"][complexity]["accuracy"].append(accuracy)
-                    self.chapter5_metrics["by_complexity"][complexity]["tokens"].append(metadata["token_count"])
-                    
-                    self.chapter5_metrics["rag_comparison"]["with_rag"]["response_time"].append(time_taken)
-                    self.chapter5_metrics["rag_comparison"]["with_rag"]["accuracy"].append(accuracy)
-                    self.chapter5_metrics["rag_comparison"]["with_rag"]["tokens"].append(metadata["token_count"])
-                    
-                    # Log to W&B
-                    if self.wandb_tracking and self.wandb_tracker:
-                        self.wandb_tracker.log_conversation(
-                            session_id=f"eval_general_{complexity}_{i}",
-                            user_id="evaluator",
-                            chat_type="general",
-                            query=query_text,
-                            response=response,
-                            context_used=metadata["retrieved_docs"],
-                            tokens=metadata["token_count"],
-                            response_time=time_taken,
-                            feedback=None,
-                            query_complexity=complexity,
-                            accuracy_score=accuracy
-                        )
                 
                 # Test without RAG
-                response, time_taken, metadata = self._generate_response(
-                    query_text, "general", with_rag=False
+                self._run_query(
+                    query_data, f"GE{i+1}_no_rag", complexity, "general", with_rag=False,
+                    metric_groups=[self.chapter5_metrics["rag_comparison"]["without_rag"]]
                 )
-                accuracy = self._evaluate_response_quality(query_data, response)
-                
-                # Store results
-                result = {
-                    "query_id": f"GE{i+1}_no_rag",
-                    "query_text": query_text,
-                    "query_complexity": complexity,
-                    "query_category": query_data["category"],
-                    "response_time": round(time_taken, 4),
-                    "accuracy": round(accuracy, 4),
-                    "tokens": metadata["token_count"],
-                    "with_rag": False,
-                    "error": metadata.get("error")
-                }
-                self.results["general"].append(result)
-                
-                self.chapter5_metrics["rag_comparison"]["without_rag"]["response_time"].append(time_taken)
-                self.chapter5_metrics["rag_comparison"]["without_rag"]["accuracy"].append(accuracy)
-                self.chapter5_metrics["rag_comparison"]["without_rag"]["tokens"].append(metadata["token_count"])
         
         # Test study support queries
         print("\n\n🎓 Testing Study Support...")
@@ -327,52 +391,20 @@ class EnhancedLLMEvaluator:
             
             for i in range(min(iterations_per_complexity, len(queries))):
                 query_data = queries[i % len(queries)]
-                query_text = query_data["query"]
-                print(f"    - {query_text[:60]}...")
+                print(f"    - {query_data['query'][:60]}...")
                 
-                response, time_taken, metadata = self._generate_response(
-                    query_text, "study", with_rag=False
+                self._run_query(
+                    query_data, f"SS{i+1}", complexity, "study", with_rag=False,
+                    metric_groups=[
+                        self.chapter5_metrics["overall"],
+                        self.chapter5_metrics["by_complexity"][complexity]
+                    ],
+                    wandb_session=f"eval_study_{complexity}_{i}"
                 )
-                accuracy = self._evaluate_response_quality(query_data, response)
-                
-                # Store results
-                result = {
-                    "query_id": f"SS{i+1}",
-                    "query_text": query_text,
-                    "query_complexity": complexity,
-                    "query_category": query_data["category"],
-                    "response_time": round(time_taken, 4),
-                    "accuracy": round(accuracy, 4),
-                    "tokens": metadata["token_count"],
-                    "with_rag": False,
-                    "error": metadata.get("error")
-                }
-                self.results["study"].append(result)
-                
-                # Update Chapter 5 metrics
-                self.chapter5_metrics["overall"]["response_time"].append(time_taken)
-                self.chapter5_metrics["overall"]["accuracy"].append(accuracy)
-                self.chapter5_metrics["overall"]["tokens"].append(metadata["token_count"])
-                
-                self.chapter5_metrics["by_complexity"][complexity]["response_time"].append(time_taken)
-                self.chapter5_metrics["by_complexity"][complexity]["accuracy"].append(accuracy)
-                self.chapter5_metrics["by_complexity"][complexity]["tokens"].append(metadata["token_count"])
-                
-                # Log to W&B
-                if self.wandb_tracking and self.wandb_tracker:
-                    self.wandb_tracker.log_conversation(
-                        session_id=f"eval_study_{complexity}_{i}",
-                        user_id="evaluator",
-                        chat_type="study_support",
-                        query=query_text,
-                        response=response,
-                        context_used=[],
-                        tokens=metadata["token_count"],
-                        response_time=time_taken,
-                        feedback=None,
-                        query_complexity=complexity,
-                        accuracy_score=accuracy
-                    )
+        
+        # Stop here if too many calls failed: no summary, charts or HTML report
+        # are written for a run that cannot be trusted.
+        self._check_error_rate()
         
         # Generate Chapter 5 specific outputs
         self._generate_chapter5_report()
@@ -422,6 +454,7 @@ class EnhancedLLMEvaluator:
                 "study": self.study_model
             },
             "overall_performance": overall_metrics,
+            "errors": self._error_stats(),
             "performance_by_complexity": complexity_metrics,
             "rag_comparison": rag_metrics,
             "chapter5_targets": {
@@ -429,10 +462,11 @@ class EnhancedLLMEvaluator:
                 "target_accuracy": 0.935,
                 "target_avg_tokens": 783
             },
+            # bool(): NumPy comparisons return numpy.bool_, which json.dump rejects.
             "target_achievement": {
-                "response_time_achieved": overall_metrics["avg_response_time"] <= 3.26,
-                "accuracy_achieved": overall_metrics["avg_accuracy"] >= 0.935,
-                "token_efficiency_achieved": overall_metrics["avg_tokens"] <= 783
+                "response_time_achieved": bool(overall_metrics["avg_response_time"] <= 3.26),
+                "accuracy_achieved": bool(overall_metrics["avg_accuracy"] >= 0.935),
+                "token_efficiency_achieved": bool(overall_metrics["avg_tokens"] <= 783)
             }
         }
         
@@ -590,13 +624,13 @@ class EnhancedLLMEvaluator:
                 f"{np.mean(self.chapter5_metrics['overall']['response_time']):.3f}s",
                 f"{np.mean(self.chapter5_metrics['overall']['accuracy'])*100:.1f}%",
                 f"{np.mean(self.chapter5_metrics['overall']['tokens']):.0f}",
-                f"{sum(1 for r in self.results['general'] + self.results['study'] if r.get('error')) / len(self.results['general'] + self.results['study']) * 100:.1f}%"
+                f"{self._error_stats()['error_rate'] * 100:.1f}%"
             ],
             "Target": ["3.26s", "93.5%", "783", "<1%"],
             "Status": ["✅" if np.mean(self.chapter5_metrics['overall']['response_time']) <= 3.26 else "❌",
                       "✅" if np.mean(self.chapter5_metrics['overall']['accuracy']) >= 0.935 else "❌",
                       "✅" if np.mean(self.chapter5_metrics['overall']['tokens']) <= 783 else "❌",
-                      "✅" if sum(1 for r in self.results['general'] + self.results['study'] if r.get('error')) / max(len(self.results['general'] + self.results['study']), 1) < 0.01 else "❌"]
+                      "✅" if self._error_stats()['error_rate'] < 0.01 else "❌"]
        }
        
         # Create table
@@ -741,7 +775,9 @@ class EnhancedLLMEvaluator:
         ax3.legend()
         
         # 4. Performance Radar Chart (if possible)
-        ax4 = axes[1, 1]
+        # The radar chart needs polar axes, so swap out the default ones.
+        axes[1, 1].remove()
+        ax4 = fig.add_subplot(2, 2, 4, projection='polar')
         complexity_levels = ['simple', 'medium', 'complex']
         metrics = ['Accuracy', 'Speed', 'Efficiency']
         
@@ -788,6 +824,9 @@ def main():
                         help="Disable W&B tracking during evaluation")
     parser.add_argument("--disable-rag", action="store_true",
                         help="Disable RAG for testing")
+    parser.add_argument("--max-error-rate", type=float, default=DEFAULT_MAX_ERROR_RATE,
+                        help="Stop without a report if more than this share of model calls fail "
+                             f"(default: {DEFAULT_MAX_ERROR_RATE})")
     args = parser.parse_args()
     
     # Load retriever for RAG
@@ -810,11 +849,17 @@ def main():
         study_model=CLAUDE_MODEL,
         retriever=retriever,
         output_dir=args.output_dir,
-        wandb_tracking=not args.disable_wandb
+        wandb_tracking=not args.disable_wandb,
+        max_error_rate=args.max_error_rate
     )
     
     # Run Chapter 5 specific evaluation
-    evaluator.run_chapter5_evaluation(iterations_per_complexity=args.iterations)
+    try:
+        evaluator.run_chapter5_evaluation(iterations_per_complexity=args.iterations)
+    except EvaluationError as e:
+        print(f"\n❌ Evaluation stopped: {e}")
+        print("No summary or report was written.")
+        sys.exit(1)
     
     # Generate final HTML report
     generate_html_report(args.output_dir)

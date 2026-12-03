@@ -115,6 +115,10 @@ python evaluate_llm_responses.py --disable-wandb      # run without W&B logging
 
 The saved run in `evaluation_results/` covers 150 responses: 100 from the General chat (50 with RAG, 50 without) and 50 from Study Support.
 
+**Failed calls are never scored.** Each model is sent to its own provider (Claude models to Anthropic, GPT models to OpenAI). If a call fails, it is logged to `chapter5_failed_calls.csv` and left out of every average. If more than 10% of calls fail, the script stops without writing a summary or report; change the limit with `--max-error-rate`.
+
+> **About `chapter5_evaluation_summary.json`:** this file comes from a run made in May 2025, before the fix above. In that run every General chat call failed, because requests for a Claude model were sent through the OpenAI client, and each failure was scored as a 0% answer with 0 tokens. The file is also cut off, because the summary writer crashed. It is kept as a record of the bug, not as a result. Re-running the script replaces it.
+
 ## Engineering notes
 
 - **Modular services behind one gateway:** each capability is its own class, registered and called through a routing layer that also measures it.
